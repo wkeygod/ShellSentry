@@ -1,0 +1,6 @@
+__pycache__/
+.env*
+*.gpg
+*.key
+state/
+.venv/
