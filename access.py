@@ -51,11 +51,12 @@ HOST = socket.gethostname()
 
 FIELD = re.compile(r'(\w+(?:\[\d+\])?)=("(?:[^"\\]|\\.)*"|\S+)')
 EVENT = re.compile(r'msg=audit\((\d+)\.\d+:(\d+)\)')
-ACCEPTED = re.compile(r'Accepted (\S+) for (\S+) from (\S+) port (\d+) \S+(?:: (\S+) (SHA256:\S+))?')
+ACCEPTED = re.compile(r'Accepted (\S+) for (\S+) from (\S+) port (\d+)(?: [^\s:]+)?(?:: (\S+) (SHA256:\S+))?')
 SECRETS = [
     (re.compile(r'(?i)((?:^|\s)-p)(?=\S)\S+'), r'\1***'),                                  # mysql -pSECRET
     (re.compile(r'(?i)(--?(?:password|passwd|pass|pwd|token|secret|api-?key|key)(?:=|\s+))\S+'), r'\1***'),
-    (re.compile(r'(?i)(\b\w*(?:password|passwd|pass|pwd|token|secret|apikey|api_key)\w*\s*[=:]\s*)\S+'), r'\1***'),
+    (re.compile(r'(?i)(\b(\w*(?:password|passwd|pass|pwd|token|secret|apikey|api_key)\w*)\s*[=:]\s*)(\S+)'),
+     lambda m: m.group(0) if m.group(2) in ('PWD', 'OLDPWD') and m.group(3).startswith('/') else m.group(1) + '***'),
     (re.compile(r'(?i)(sshpass\s+-p\s*)\S+'), r'\1***'),
     (re.compile(r'(?i)(identified\s+by\s+)(\'[^\']*\'|"[^"]*"|\S+)'), r'\1***'),
     (re.compile(r'(?i)(\s-u\s+[^:\s]+:)\S+'), r'\1***'),                                    # curl -u user:pass
@@ -146,11 +147,16 @@ def lookup(command):
 
 
 def computer_name(addr):
-    """Its name on the network: DNS first, then the local network (.local, avahi), else ''."""
+    """Its name on the network: DNS first, then the local network (.local, avahi), then the Windows name (NetBIOS),
+    else ''. An SSH client never sends its computer's name: only what the computer announces on the network is known."""
     for command in (['getent', 'hosts', addr], ['avahi-resolve', '-a', addr]):
         parts = lookup(command).split()
-        if len(parts) >= 2 and parts[1] != addr:
+        if len(parts) >= 2 and parts[0] == addr and parts[1] != addr:
             return parts[1]
+    for line in lookup(['nmblookup', '-A', addr]).splitlines():
+        m = re.match(r'\s+(\S+)\s+<00>\s+-\s+(?!<GROUP>)', line)
+        if m:
+            return f'{m.group(1)} (Windows name)'
     return ''
 
 
@@ -206,6 +212,8 @@ def details(s):
     else:
         lines.append(f"From: {addr} | TTY: {s.get('tty') or '?'}")
     lines.append(f"Signed in: {s['start']}")
+    if remote:
+        s['name'] = name
     return lines
 
 
@@ -237,6 +245,19 @@ def tail(path, n):
             return fh.read().decode('utf-8', 'replace').splitlines()[-n:] if n > 0 else []
     except OSError:
         return []
+
+
+ANSI = re.compile(r'\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[@-Z\\-_]|\[[0-9;]*m')
+
+
+def clean(lines):
+    """Log lines without colour codes and without the warning's animation (lines with no letters or digits)."""
+    out = []
+    for ln in lines:
+        ln = ANSI.sub('', ln).rstrip()
+        if len(re.findall(r'[A-Za-z0-9]', ln)) >= 2:
+            out.append(ln)
+    return out
 
 
 def split_file(path, size=TELEGRAM_PART):
@@ -415,8 +436,16 @@ def parent_name(ppid):
         return None
 
 
+def logind(ses):
+    """What systemd-logind knows of the login session (its number is the audit session number)."""
+    if not str(ses).isdigit() or ses == UNSET:
+        return {}
+    out = lookup(['loginctl', 'show-session', ses, '-p', 'RemoteHost', '-p', 'Remote', '-p', 'Leader', '-p', 'Timestamp'])
+    return dict(line.split('=', 1) for line in out.splitlines() if '=' in line)
+
+
 def session_origin(ses):
-    """For a session opened before the watcher started: (SSH client address, its sshd pid, client port)."""
+    """For a session the watcher did not see open: (SSH client address, its sshd pid, client port, sign-in time)."""
     addr, sshd, port = None, None, None
     for pid in os.listdir('/proc'):
         if not pid.isdigit():
@@ -436,7 +465,12 @@ def session_origin(ses):
                             addr, port = value[0].decode(), value[1].decode()
         except (OSError, IndexError, UnicodeDecodeError):
             continue
-    return addr, sshd, port
+    info = logind(ses)                  # sudo -i / su - start with a clean environment: logind still knows
+    if addr is None and info.get('RemoteHost') and info.get('Remote', 'yes') == 'yes':
+        addr = info['RemoteHost']
+    if addr and not sshd and info.get('Leader', '0') != '0':
+        sshd = info['Leader']
+    return addr, sshd, port, info.get('Timestamp') or None
 
 
 def user_name(uid):
@@ -451,6 +485,7 @@ class Watcher:
         self.conf, self.include_trusted, self.live = conf, include_trusted, live
         self.send = send or (lambda subject, text: watch.notify(text, subject))
         self.sessions = {}
+        self.origins = {}                    # session -> (address, sshd pid, sign-in time) of every SSH login seen
         self.event, self.parts = None, []
 
     def trusted(self, addr, pid):
@@ -472,6 +507,8 @@ class Watcher:
         start = kinds.get('USER_START')
         if start and start.get('op', '').strip('"') == 'PAM:session_open':
             ses, addr = start.get('ses', ''), unq(start.get('addr', '?'))
+            if ses and ses != UNSET and 'sshd' in unq(start.get('exe', '')):
+                self.origins[ses] = (addr, start.get('pid'), time.strftime('%Y-%m-%d %H:%M:%S', at))
             if ses and ses != UNSET and ses not in self.sessions and 'sshd' in unq(start.get('exe', '')):
                 if addr in ('?', '', '::1', '127.0.0.1') or self.trusted(addr, start.get('pid')):
                     self.sessions[ses] = {'skip': True}
@@ -481,6 +518,9 @@ class Watcher:
             return
         end = kinds.get('USER_END')
         if end and end.get('op', '').strip('"') == 'PAM:session_close':
+            if 'sshd' not in unq(end.get('exe', '')):
+                return                       # sudo / su ending inside the login: the SSH session goes on
+            self.origins.pop(end.get('ses', ''), None)
             s = self.sessions.pop(end.get('ses', ''), None)
             if s and not s['skip'] and s['hit']:
                 self.flush(end.get('ses', ''), s, closing=True)
@@ -493,14 +533,21 @@ class Watcher:
         s = self.sessions.get(ses)
         if s is None:
             tty = sc.get('tty', '(none)')
-            origin, sshd, port = session_origin(ses) if self.live else (None, None, None)
+            if ses in self.origins:
+                origin, sshd, began = self.origins[ses]
+                port = None
+            else:
+                origin, sshd, port, began = session_origin(ses) if self.live else (None, None, None, None)
+            if origin in ('?', '', '::1', '127.0.0.1'):
+                origin = None
             if origin and self.trusted(origin, sshd):
                 self.sessions[ses] = {'skip': True}
                 return
             if not origin and not tty.startswith(('pts', 'tty')):
                 return                       # never seen opening, no SSH, no terminal: a service or a timer
             s = self.sessions[ses] = self.new(origin or 'this server itself (no SSH)', user_name(sc.get('auid', '')),
-                                              'before the watcher started', sshd=sshd, remote=bool(origin), port=port)
+                                              began or 'before the watcher started', sshd=sshd, remote=bool(origin),
+                                              port=port)
         if s['skip']:
             return
         tty = sc.get('tty', '')
@@ -508,7 +555,9 @@ class Watcher:
             s['tty'] = '/dev/' + tty.replace('pts', 'pts/', 1) if tty.startswith('pts') else '/dev/' + tty
         if key == 'shellsentry_trap':
             if not s['hit']:
-                self.reach(ses, s, f'{clock} the warning fired (someone entered the folder)', hook=True)
+                typed = self.trap_typed()
+                self.reach(ses, s, f'{clock} the warning fired (someone entered the folder)'
+                           + (f'\n{typed}' if typed else ''), hook=True)
             else:
                 s['trap'] = True             # the warning wrote again: its log goes with the next message
             return
@@ -561,11 +610,34 @@ class Watcher:
                   + self.trap_log()
                   + 'The next commands of this session will follow.')
 
+    def trap_typed(self):
+        """From the newest warning entry ('=== TRAP ...' then '  Key: value | Key: value' lines): what they typed."""
+        for _ in range(3 if self.live else 1):          # the warning may still be writing its entry
+            for f in self.conf.files:
+                lines = clean(tail(f, 400))
+                heads = [i for i, ln in enumerate(lines) if ln.startswith('===')]
+                if not heads:
+                    continue
+                info = {}
+                for ln in lines[heads[-1] + 1:]:
+                    for part in ln.split(' | '):
+                        k, sep, v = part.strip().partition(': ')
+                        if sep:
+                            info.setdefault(k, v.strip())
+                if info.get('AttemptedCmd'):
+                    where = [x for x in (f"in {info['PWD']}" if info.get('PWD', '').startswith('/') else '',
+                                         f"from: {info['ParentCmd']}" if info.get('ParentCmd') not in (None, '', 'unknown')
+                                         else '') if x]
+                    return mask(f"Typed: {info['AttemptedCmd']}" + (f"   ({', '.join(where)})" if where else ''))[:400]
+            if self.live:
+                time.sleep(0.5)
+        return ''
+
     def trap_log(self):
-        """The last lines of each WATCH_FILES log (what the warning wrote), passwords masked."""
+        """The last lines of each WATCH_FILES log (what the warning wrote), passwords masked, screen effects left out."""
         out = ''
         for f in self.conf.files:
-            lines = tail(f, self.conf.trap_lines)
+            lines = clean(tail(f, 2000))[-self.conf.trap_lines:]
             if lines:
                 out += f'Warning log {f} (last {len(lines)} lines):\n' + '\n'.join(mask(ln)[:300] for ln in lines) + '\n\n'
         return out
@@ -585,8 +657,9 @@ class Watcher:
         log = self.trap_log() if s.pop('trap', False) else ''
         if not shown and not closing and not log:
             return
-        self.send(f"{self.conf.name}, commands: {s['acct']} from {s['addr']}",
-                  f"Server: {HOST}\nAccount: {s['acct']}  From: {s['addr']}  Session: {ses}\n\n"
+        where = s['addr'] + (f" ({s['name']})" if s.get('name') else '')
+        self.send(f"{self.conf.name}, commands: {s['acct']} from {where}",
+                  f"Server: {HOST}\nAccount: {s['acct']}  From: {where}  Session: {ses}\n\n"
                   + ('\n'.join(shown) if shown else '(no other command)') + ('\nSigned out.' if closing else '')
                   + ('\n\n' + log.rstrip() if log else ''))
 

@@ -166,6 +166,56 @@ class Extras(unittest.TestCase):
             sent = self.run_log(log(commands=[('logger -t ACCESS_TRAP hi', '/root')]), c)
             self.assertIn('red warning fired', sent[0][1])
 
+    def test_sudo_closing_does_not_lose_who_it_is(self):
+        """sudo -i opens and closes its own PAM session inside the SSH login: the address must stay known."""
+        lines = log(commands=[('uptime', '/root')], close=False)
+        lines += [l.replace('USER_START', 'USER_END').replace('session_open', 'session_close')
+                   .replace('/usr/sbin/sshd', '/usr/bin/sudo').replace(':101)', ':150)').replace(':101)', ':150)')
+                  for l in log(close=False)[:2]]
+        lines += log(commands=[('ls -la project', '/srv')], close=False)[2:]
+        sent = self.run_log(lines)
+        self.assertEqual(len(sent), 1, sent)
+        self.assertIn('reached: root from 198.51.100.9', sent[0][0])
+        self.assertNotIn('no SSH', sent[0][1])
+
+    def test_origin_from_logind_when_the_processes_say_nothing(self):
+        out = 'RemoteHost=198.51.100.9\nLeader=900\nTimestamp=Wed 2026-12-16 17:36:12 CET\nRemote=yes\n'
+        with patch('access.lookup', return_value=out), patch('os.listdir', return_value=[]):
+            self.assertEqual(access.session_origin('5'), ('198.51.100.9', '900', None, 'Wed 2026-12-16 17:36:12 CET'))
+        with patch('access.lookup', return_value='Remote=no\nLeader=12\n'), patch('os.listdir', return_value=[]):
+            self.assertEqual(access.session_origin('5')[0], None)
+
+    def test_key_read_from_the_sign_in_line(self):
+        line = 'Accepted publickey for root from 198.51.100.9 port 34408 ssh2: ED25519 SHA256:AbC/12+x'
+        self.assertEqual(access.ACCEPTED.search(line).groups()[4:], ('ED25519', 'SHA256:AbC/12+x'))
+        line = 'Accepted password for root from 198.51.100.9 port 55750 ssh2'
+        self.assertEqual(access.ACCEPTED.search(line).groups(), ('password', 'root', '198.51.100.9', '55750', None, None))
+
+    def test_windows_name_from_netbios(self):
+        nmb = ('Looking up status of 198.51.100.9\n\tWORKGROUP       <00> - <GROUP> B <ACTIVE>\n'
+               '\tDESKTOP-OFFICE1  <00> -         B <ACTIVE>\n')
+        with patch('access.lookup', side_effect=['', 'Failed to resolve address', nmb]):
+            self.assertEqual(access.computer_name('198.51.100.9'), 'DESKTOP-OFFICE1 (Windows name)')
+
+    def test_warning_says_what_was_typed_and_drops_screen_junk(self):
+        with tempfile.TemporaryDirectory() as temp:
+            trap = Path(temp) / 'access_audit.log'
+            junk = '\x1b[31m呪呪呪 \x1b[0m\n\n】 [0m\n●呪呪 [0m\n' * 20
+            trap.write_text('=== TRAP TRIGGERED: 2026-12-16 17:30:00 CET ===\n  ParentCmd: bash | AttemptedCmd: cd old\n'
+                            + junk + '=== TRAP TRIGGERED: 2026-12-16 17:36:52 CET ===\n'
+                            '  User: root (Real/Sudo: alice) | TTY: /dev/pts/7 | LoginAt: unknown\n'
+                            '  Laptop: unknown | ClientIP: 198.51.100.9:55750 | Server: 192.0.2.1:22\n'
+                            '  MAC: 90:e8:68:00:00:01 (REACHABLE) | PWD: /root\n'
+                            '  ParentCmd: sudo -i  | AttemptedCmd: ls -la project\n')
+            c = conf(WATCH_FILES=str(trap))
+            text = self.run_log(log(trap=str(trap)), c)[0][1]
+            self.assertIn('Typed: ls -la project   (in /root, from: sudo -i)', text)
+            self.assertNotIn('呪', text)
+            self.assertNotIn('[0m', text)
+            self.assertIn('PWD: /root', text)                  # a folder, not a password
+            self.assertIn('AttemptedCmd: cd old', text)
+        self.assertNotIn('abc', access.mask('MYSQL_PWD=abc'))
+
 
 if __name__ == '__main__':
     unittest.main()
