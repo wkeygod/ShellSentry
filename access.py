@@ -37,6 +37,7 @@ FLUSH_SECONDS = 60
 BEFORE = 10                    # commands kept from before the session reached the folder
 MAX_PER_FLUSH = 80
 UNSET = '4294967295'
+LOOK_AGAIN = 300              # seconds before the origin of a session not watched is looked up again
 KEYS = ('shellsentry_cmd', 'shellsentry_read', 'shellsentry_trap')
 STATE = '/var/lib/shellsentry'
 TELEGRAM_PART = 45 * 1024 * 1024        # a Telegram bot cannot send a file over 50 MB
@@ -486,6 +487,7 @@ class Watcher:
         self.send = send or (lambda subject, text: watch.notify(text, subject))
         self.sessions = {}
         self.origins = {}                    # session -> (address, sshd pid, sign-in time) of every SSH login seen
+        self.looked = {}                     # session -> (when, session_origin answer): /proc is not scanned each time
         self.event, self.parts = None, []
 
     def trusted(self, addr, pid):
@@ -537,7 +539,11 @@ class Watcher:
                 origin, sshd, began = self.origins[ses]
                 port = None
             else:
-                origin, sshd, port, began = session_origin(ses) if self.live else (None, None, None, None)
+                when, found = self.looked.get(ses, (0, None))
+                if found is None or time.time() - when > LOOK_AGAIN:
+                    found = session_origin(ses) if self.live else (None, None, None, None)
+                    self.looked[ses] = (time.time(), found)
+                origin, sshd, port, began = found
             if origin in ('?', '', '::1', '127.0.0.1'):
                 origin = None
             if origin and self.trusted(origin, sshd):
@@ -664,6 +670,9 @@ class Watcher:
                   + ('\n\n' + log.rstrip() if log else ''))
 
     def tick(self):
+        now = time.time()
+        for ses in [k for k, (when, _) in self.looked.items() if now - when > LOOK_AGAIN]:
+            del self.looked[ses]
         for ses, s in list(self.sessions.items()):
             if (not s.get('skip') and s.get('hit') and (s['cmds'] or s.get('trap'))
                     and time.time() - s['last'] >= FLUSH_SECONDS):

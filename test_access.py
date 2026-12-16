@@ -191,6 +191,18 @@ class Extras(unittest.TestCase):
         line = 'Accepted password for root from 198.51.100.9 port 55750 ssh2'
         self.assertEqual(access.ACCEPTED.search(line).groups(), ('password', 'root', '198.51.100.9', '55750', None, None))
 
+    def test_session_not_watched_is_looked_up_once(self):
+        """A local session (the server's own screen, a service with a login id) runs many commands: one lookup."""
+        lines = log(ses='7', commands=[('uptime', '/root')] * 5, close=False)[2:]
+        lines = [l.replace('tty=pts0', 'tty=(none)') for l in lines]
+        w = access.Watcher(conf(), send=lambda s, t: None, live=True)
+        with patch('access.session_origin', return_value=(None, None, None, None)) as found, \
+                patch('access.parent_name', return_value='bash'):
+            for line in lines:
+                w.feed(line)
+            w.finish()
+        self.assertEqual(found.call_count, 1)
+
     def test_windows_name_from_netbios(self):
         nmb = ('Looking up status of 198.51.100.9\n\tWORKGROUP       <00> - <GROUP> B <ACTIVE>\n'
                '\tDESKTOP-OFFICE1  <00> -         B <ACTIVE>\n')
