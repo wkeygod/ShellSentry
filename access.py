@@ -621,7 +621,7 @@ class Watcher:
         for _ in range(3 if self.live else 1):          # the warning may still be writing its entry
             for f in self.conf.files:
                 lines = clean(tail(f, 400))
-                heads = [i for i, ln in enumerate(lines) if ln.startswith('===')]
+                heads = [i for i, ln in enumerate(lines) if ln.startswith('=== TRAP') or ln == '===']
                 if not heads:
                     continue
                 info = {}
@@ -643,7 +643,10 @@ class Watcher:
         """The last lines of each WATCH_FILES log (what the warning wrote), passwords masked, screen effects left out."""
         out = ''
         for f in self.conf.files:
-            lines = clean(tail(f, 2000))[-self.conf.trap_lines:]
+            lines = clean(tail(f, 2000))
+            heads = [i for i, ln in enumerate(lines) if ln.startswith('=== TRAP')]
+            newest = len(lines) - heads[-1] if heads else 0      # the newest entry is always shown whole
+            lines = lines[-min(max(self.conf.trap_lines, newest), 150):]
             if lines:
                 out += f'Warning log {f} (last {len(lines)} lines):\n' + '\n'.join(mask(ln)[:300] for ln in lines) + '\n\n'
         return out

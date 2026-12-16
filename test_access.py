@@ -228,6 +228,18 @@ class Extras(unittest.TestCase):
             self.assertIn('AttemptedCmd: cd old', text)
         self.assertNotIn('abc', access.mask('MYSQL_PWD=abc'))
 
+    def test_newest_warning_entry_shown_whole(self):
+        with tempfile.TemporaryDirectory() as temp:
+            trap = Path(temp) / 'access_audit.log'
+            report = ''.join(f'  Report line {i}: value\n' for i in range(1, 41))
+            trap.write_text('old line one\nold line two\n=== TRAP TRIGGERED: 2026-12-16 18:50:00 CET ===\n'
+                            '  ParentCmd: sudo -i  | AttemptedCmd: ls -la project\n' + report)
+            text = self.run_log(log(trap=str(trap)), conf(WATCH_FILES=str(trap)))[0][1]
+            self.assertIn('=== TRAP TRIGGERED: 2026-12-16 18:50:00', text)
+            self.assertIn('Report line 40', text)
+            self.assertIn('Typed: ls -la project', text)
+            self.assertNotIn('old line one', text)
+
 
 if __name__ == '__main__':
     unittest.main()
