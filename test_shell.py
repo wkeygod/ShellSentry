@@ -49,6 +49,8 @@ class ShellExit(unittest.TestCase):
                 self.assertNotIn(b'survived', out)
                 self.assertIn(b'\033[1;31m[PRIVATE DIRECTORY]', err)
                 self.assertIn(b'closing this SSH shell', err)
+                self.assertIn(b'SSH client: 192.0.2.1 1234 192.0.2.2 22 | TTY: /dev/pts/', err)
+                self.assertIn(b"Don't turn around.", err)
 
     def test_stay(self):
         for options in [dict(enabled='0'), dict(ssh=False), dict(match=False),

@@ -15,7 +15,7 @@ def conf(**extra):
     return access.Config(cfg)
 
 
-def log(ses='5', addr='198.51.100.9', commands=(), opened=None, close=True):
+def log(ses='5', addr='198.51.100.9', commands=(), opened=None, close=True, trap=None):
     n = [100]
 
     def rec(*records):
@@ -35,6 +35,10 @@ def log(ses='5', addr='198.51.100.9', commands=(), opened=None, close=True):
         lines += rec(f'type=SYSCALL @ arch=c000003e syscall=257 success=yes exit=3 ppid=1 pid=3 auid=1000 uid=0 '
                      f'tty=pts0 ses={ses} comm="cp" exe="/usr/bin/cp" key="shellsentry_read"',
                      f'type=PATH @ item=0 name="{opened}" nametype=NORMAL')
+    if trap:
+        lines += rec(f'type=SYSCALL @ arch=c000003e syscall=257 success=yes exit=3 ppid=1 pid=4 auid=1000 uid=0 '
+                     f'tty=pts7 ses={ses} comm="bash" exe="/usr/bin/bash" key="shellsentry_trap"',
+                     f'type=PATH @ item=0 name="{trap}" nametype=NORMAL')
     if close:
         lines += rec(f"type=USER_END @ pid=900 uid=0 auid=1000 ses={ses} msg='op=PAM:session_close acct=\"root\" "
                      f"exe=\"/usr/sbin/sshd\" addr={addr} res=success'")
@@ -96,6 +100,71 @@ class Access(unittest.TestCase):
     def test_mask(self):
         for text in ('--password=abc', 'curl -u me:abc', 'https://me:abc@host', 'TOKEN=abc'):
             self.assertNotIn('abc', access.mask(text), text)
+
+
+class Extras(unittest.TestCase):
+    run_log = Access.run_log
+
+    def test_details_of_the_person(self):
+        s = {'addr': '198.51.100.9', 'acct': 'root', 'start': '2026-12-16 17:00:00', 'remote': True,
+             'sshd': '900', 'port': None, 'tty': '/dev/pts/7'}
+        login = {'method': 'publickey', 'port': '47800', 'key_type': 'ED25519', 'key': 'SHA256:abc'}
+        with patch('access.signin', return_value=login), patch('access.computer_name', return_value='Someone.local'), \
+                patch('access.mac_of', return_value='90:e8:68:00:00:01'), patch('access.maker_of', return_value='Maker Inc'), \
+                patch('access.key_label', return_value='someone@laptop'):
+            text = '\n'.join(access.details(s))
+        self.assertIn('Computer: Someone.local | SSH client: 198.51.100.9 port 47800 | TTY: /dev/pts/7', text)
+        self.assertIn('90:e8:68:00:00:01 (Maker Inc)', text)
+        self.assertIn('ED25519 key SHA256:abc (someone@laptop)', text)
+        with patch('access.signin', return_value={'method': 'password', 'port': '5'}), \
+                patch('access.computer_name', return_value=''), patch('access.mac_of', return_value=''):
+            self.assertIn('Signed in with: password', '\n'.join(access.details(s)))
+
+    def test_disconnect_never_touches_services(self):
+        self.assertEqual(access.disconnect(access.UNSET), 0)
+        self.assertEqual(access.disconnect(''), 0)
+        cmds = [('ls', DIR)]
+        sent = self.run_log(log(commands=cmds), conf(DISCONNECT='1'))
+        self.assertIn('Disconnected', sent[0][1])
+        sent = self.run_log(log(commands=[('logger -t ShellSentry x', '/root')]), conf(DISCONNECT='1'))
+        self.assertNotIn('Disconnected', sent[0][1])          # the warning hook closes its own shell
+
+    def test_backup_the_moment_it_is_reached(self):
+        with tempfile.TemporaryDirectory() as temp:
+            c = conf(BACKUP_COMMAND='echo dump-done', STATE_DIR=temp)
+            sent = self.run_log(log(commands=[('ls', DIR)]), c)
+            self.assertIn('Backup: started now.', sent[0][1])
+            c.backup.running.join(10)
+            report = [m for m in sent if m[0].startswith('Backup')]
+            self.assertIn('Backup finished (exit 0)', report[0][0])
+            self.assertIn('dump-done', report[0][1])
+            again = self.run_log(log(ses='6', commands=[('ls', DIR)]), c)
+            self.assertIn('less than 10 minutes', again[0][1])
+
+    def test_split_for_telegram(self):
+        with tempfile.TemporaryDirectory() as temp:
+            f = Path(temp) / 'b.gpg'
+            f.write_bytes(b'x' * 25)
+            self.assertEqual(access.split_file(str(f), 100), [str(f)])
+            parts = access.split_file(str(f), 10)
+            self.assertEqual([Path(p).name for p in parts], ['b.gpg.001', 'b.gpg.002', 'b.gpg.003'])
+            self.assertEqual(b''.join(Path(p).read_bytes() for p in parts), b'x' * 25)
+
+    def test_warning_log_last_30_lines(self):
+        with tempfile.TemporaryDirectory() as temp:
+            trap = Path(temp) / 'access_audit.log'
+            trap.write_text(''.join(f'line {i} password=abc{i}\n' for i in range(1, 41)))
+            c = conf(WATCH_FILES=str(trap), HOOK_TAGS='ShellSentry ACCESS_TRAP')
+            self.assertIn(f'-w {trap} -p wa -k shellsentry_trap', c.rules())
+            sent = self.run_log(log(trap=str(trap)), c)
+            self.assertIn('the warning fired', sent[0][1])
+            self.assertIn('last 30 lines', sent[0][1])
+            self.assertIn('line 40 ', sent[0][1])
+            self.assertIn('line 11 ', sent[0][1])
+            self.assertNotIn('line 10 ', sent[0][1])
+            self.assertNotIn('abc40', sent[0][1])
+            sent = self.run_log(log(commands=[('logger -t ACCESS_TRAP hi', '/root')]), c)
+            self.assertIn('red warning fired', sent[0][1])
 
 
 if __name__ == '__main__':

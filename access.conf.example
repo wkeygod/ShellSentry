@@ -9,6 +9,21 @@ WATCH_WORDS=my-project
 # With keys listed, a sign-in from that address with a password is still reported.
 TRUSTED_ADDRS=192.0.2.10
 TRUSTED_KEYS=SHA256:replace-with-your-key-fingerprint
+# End the session that reaches the folder (1 = yes).
+DISCONNECT=0
+# Backup the moment the folder is reached: your own command...
+BACKUP_COMMAND=
+BACKUP_USER=
+# ...or an encrypted copy made by ShellSentry, sent to Telegram (45 MB parts) and an rclone remote.
+SNAPSHOT_RECIPIENT=
+SNAPSHOT_INCLUDE=
+BACKUP_PRE_COMMAND=
+RCLONE_REMOTE=
+BACKUP_GAP_MINUTES=10
+# Logs written by another warning script (their last lines go in the alerts) and its logger tags.
+WATCH_FILES=
+HOOK_TAGS=ShellSentry
+TRAP_TAIL_LINES=30
 # Telegram
 NOTICE_BOT_TOKEN=
 NOTICE_CHAT_ID=

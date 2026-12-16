@@ -31,6 +31,21 @@ _folder_notice_ghost() {
     printf '\n\033[1;31m%s\033[0m\n' "$(<"$_folder_notice_home/ghost.txt")" >&2
 }
 
+# Who is here: computer name, SSH client, terminal (FOLDER_NOTICE_DETAILS=0 hides it).
+_folder_notice_details() {
+    [[ ${FOLDER_NOTICE_DETAILS:-1} == 1 ]] || return 0
+    local from=${SSH_CONNECTION%% *} name='' term
+    term=$(tty 2>/dev/null) || term='?'
+    if [[ -n $from ]]; then
+        name=$(timeout 2 getent hosts "$from" 2>/dev/null | awk '{print $2; exit}')
+        [[ -n $name ]] || name=$(timeout 2 avahi-resolve -a "$from" 2>/dev/null | awk '{print $2; exit}')
+        printf '\033[1;31m> Computer: %s | SSH client: %s | TTY: %s\033[0m\n' "${name:-unknown}" "$SSH_CONNECTION" "$term" >&2
+    else
+        printf '\033[1;31m> Local terminal: %s\033[0m\n' "$term" >&2
+    fi
+    printf '\n\033[1;31m...I found you.\nDon'"'"'t turn around.\033[0m\n' >&2
+}
+
 # FOLDER_NOTICE_BLOCK_MINUTES: once this hook has closed a shell, new shells from that address close for N minutes.
 _folder_notice_minutes() {
     local m=${FOLDER_NOTICE_BLOCK_MINUTES:-0}
@@ -73,6 +88,7 @@ _folder_notice_prompt() {
         if [[ $_folder_notice_inside == 0 ]]; then
             _folder_notice_ghost
             printf '\n\033[1;31m[PRIVATE DIRECTORY] Authorized access only. 見ているぞ\nLeave this folder if you do not have permission.\033[0m\n' >&2
+            _folder_notice_details
             _folder_notice_log
         fi
         _folder_notice_inside=1

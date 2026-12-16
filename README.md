@@ -14,7 +14,9 @@ Run each component independently, on a system you administer.
 | Red terminal warning | Bash checks the current folder at each prompt and shows the ghost |
 | Optional SSH shell exit | Ends the current participating shell with status 77 |
 | Optional block | Closes new shells from that SSH address for a number of minutes |
-| Access alerts | auditd tells who reached the folder, from where, and the commands that follow |
+| Access alerts | auditd tells who reached the folder (computer name, address and port, MAC and maker, key or password, terminal) and the commands that follow |
+| Disconnect | Optional: the session that reached the folder is ended at once, root included |
+| Instant backup | Optional: the same moment, your backup command or an encrypted copy sent to Telegram (in parts) and Google Drive (rclone) |
 | File monitoring | Compares SHA-256 hashes and file metadata against a baseline |
 | Email and Telegram | Sends change counts without filenames |
 | Encrypted snapshots | Encrypts a folder archive with a GPG public key |
@@ -49,6 +51,13 @@ The next prompt displays a bold red message. When the terminal is at least 60 co
 
 > **[PRIVATE DIRECTORY] Authorized access only. 見ているぞ**
 > Leave this folder if you do not have permission.
+> \> Computer: laptop.local | SSH client: 192.0.2.7 47800 192.0.2.2 22 | TTY: /dev/pts/7
+>
+> ...I found you.
+> Don't turn around.
+
+The computer name comes from DNS or the local network (avahi). Set `FOLDER_NOTICE_DETAILS=0` to leave the
+details out.
 
 The warning repeats after you leave and reenter. Only shells that source the
 hook participate. For persistent use, set the directory and source the hook
@@ -165,6 +174,37 @@ inside a command (`-p…`, `--password=…`, `user:pass@`, `TOKEN=…`, Telegram
 Sessions that never touch the folder send nothing, and trusted computers send nothing at all: a listed address
 **and**, when you list keys, the SSH key it signed in with. A password sign-in from a trusted address is reported.
 
+The first alert says who it is:
+
+```text
+見ているぞ My project reached: root from 192.0.2.7
+Account: root
+Computer: laptop.local | SSH client: 192.0.2.7 port 47800 | TTY: /dev/pts/7
+Network card (MAC): 90:e8:68:00:00:01 (maker from the IEEE list)
+Signed in with: ED25519 key SHA256:... (the comment of that key in authorized_keys)
+Signed in: 2026-12-16 17:00:00
+Reached with: 17:00:05 [root] cat /srv/my-project/settings.py
+Disconnected: 4 process(es) of this session stopped.
+Backup: started now.
+```
+
+The MAC address and its maker are only known for a computer on the same local network.
+
+| Setting | What it does |
+| --- | --- |
+| DISCONNECT=1 | Ends the session (every process of that login) the moment it reaches the folder. Not when the warning hook fired: the hook closes its own shell. Sessions without an SSH address (the server's own screen) are never ended. |
+| BACKUP_COMMAND | Your own backup command, started the moment the folder is reached; `BACKUP_USER` runs it as that account |
+| SNAPSHOT_RECIPIENT | Instead: ShellSentry makes an encrypted copy (GPG public key fingerprint) of `WATCH_DIRS` and `SNAPSHOT_INCLUDE` |
+| BACKUP_PRE_COMMAND | Runs first, for example a database dump into a folder listed in `SNAPSHOT_INCLUDE` |
+| RCLONE_REMOTE | Where the copy also goes, for example `gdrive:Backups` (configure rclone for root first) |
+| BACKUP_GAP_MINUTES | At most one backup in this many minutes (default 10) |
+| WATCH_FILES, HOOK_TAGS | Logs written by another warning script, and `logger -t` tags that mean a warning fired |
+| TRAP_TAIL_LINES | How many last lines of each `WATCH_FILES` log go in the alerts (default 30) |
+
+The encrypted copy goes to Telegram as one file, or in 45 MB parts `.001`, `.002`... when it is bigger
+(a bot cannot send more than 50 MB). Join them with `cat name.0* > name`, then
+`gpg --decrypt name | tar -tzf -` on the computer that holds the secret key.
+
 Install as root (Debian / Ubuntu shown):
 
 ```bash
@@ -182,7 +222,8 @@ systemctl daemon-reload && systemctl enable --now shellsentry-access
 `--dry-run` prints the messages instead of sending them, `--parse FILE` shows what a saved audit log would
 have sent, and `--include-trusted` treats your own computer like any other, for testing.
 
-The rules record every command typed in a login session, on the server's own disk, in `/var/log/audit`.
+Ending sessions is strong: list your own computer correctly and keep another way in (the server's screen or a
+console), or you can disconnect yourself. The rules record every command typed in a login session, on the server's own disk, in `/var/log/audit`.
 Tell the people who use the server. Command lines can hold secrets that the masking does not recognise, so
 keep the audit log and the alert destinations private. The configuration file holds your bot token and mail
 password: the program refuses to start unless it belongs to root with mode 600.
