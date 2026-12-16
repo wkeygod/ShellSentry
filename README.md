@@ -1,14 +1,20 @@
+<p align="center"><img src="logo.png" alt="ShellSentry: a ghost made of the kanji 呪, with the words 見ているぞ (I am watching you)" width="520"></p>
+
 # ShellSentry
 
-**By wkeygod**
+**By wkeygod** · 見ているぞ (*"I am watching you"*)
 
-ShellSentry displays a red warning when you enter a protected folder in Bash. You can also enable SSH shell exit, monitor file changes, and save encrypted snapshots.
-Run either component independently, as a regular user on a system you administer.
+ShellSentry displays a red warning when you enter a protected folder in Bash. You can also enable SSH shell exit
+with a temporary block, monitor file changes, save encrypted snapshots, and get an e-mail or Telegram alert with
+the commands of any session, root included, that reaches the folder.
+Run each component independently, on a system you administer.
 
 | Feature | How it works |
 | --- | --- |
-| Red terminal warning | Bash checks the current folder at each prompt |
+| Red terminal warning | Bash checks the current folder at each prompt and shows the ghost |
 | Optional SSH shell exit | Ends the current participating shell with status 77 |
+| Optional block | Closes new shells from that SSH address for a number of minutes |
+| Access alerts | auditd tells who reached the folder, from where, and the commands that follow |
 | File monitoring | Compares SHA-256 hashes and file metadata against a baseline |
 | Email and Telegram | Sends change counts without filenames |
 | Encrypted snapshots | Encrypts a folder archive with a GPG public key |
@@ -38,9 +44,10 @@ source ./notice.bash
 cd "$demo/project"
 ```
 
-The next prompt displays a bold red message.
+The next prompt displays a bold red message. When the terminal is at least 60 columns wide, the ghost of
+`ghost.txt` comes first. Set `FOLDER_NOTICE_GHOST=0` to show the text only.
 
-> **[PRIVATE DIRECTORY] Authorized access only.**
+> **[PRIVATE DIRECTORY] Authorized access only. 見ているぞ**
 > Leave this folder if you do not have permission.
 
 The warning repeats after you leave and reenter. Only shells that source the
@@ -73,6 +80,23 @@ device or exempt trusted keys. It checks SSH environment variables and
 terminal identity, which are not security boundaries. It does not send
 a separate logout alert or trigger a backup.
 
+### Block for a while, trust your own computer
+
+```bash
+FOLDER_NOTICE_BLOCK_MINUTES=30
+FOLDER_NOTICE_TRUST="192.0.2.10"
+```
+
+With `FOLDER_NOTICE_BLOCK_MINUTES`, once the hook has closed a shell, every new SSH shell from that client
+address that loads the hook is closed at once, with the minutes left, until the time is up. The mark is kept
+per account in `~/.local/state/ShellSentry/blocked` (or `FOLDER_NOTICE_STATE`); delete it to lift a block.
+Addresses in `FOLDER_NOTICE_TRUST` (separated by spaces) still see the warning but are never closed or blocked.
+An address is easy to share or fake, so this only keeps you from locking yourself out: it proves nothing.
+Keep a console or another administrator account that does not load the hook.
+
+When `logger` is available, each warning also writes a `ShellSentry` line to the system log, which the access
+alerts below use. Set `FOLDER_NOTICE_LOG=0` to turn it off.
+
 ## Monitor a real project
 
 Start from files you have independently verified. Use a private state directory
@@ -97,7 +121,10 @@ Set environment variables privately before starting the monitor.
 
 | Setting | Purpose |
 | --- | --- |
-| NOTICE_EMAIL | Recipient address for a configured local /usr/sbin/sendmail |
+| NOTICE_EMAIL | Recipient address |
+| NOTICE_SMTP_HOST | Mail server to send through; without it, a configured local /usr/sbin/sendmail is used |
+| NOTICE_SMTP_PORT | 465 (SSL, default) or 587 (STARTTLS) |
+| NOTICE_SMTP_USER, NOTICE_SMTP_PASSWORD, NOTICE_FROM | Account of the mail server (for Gmail, an app password) |
 | NOTICE_BOT_TOKEN | Telegram bot token |
 | NOTICE_CHAT_ID | Destination Telegram chat ID |
 
@@ -128,15 +155,47 @@ manage retention separately. To list an archive on the recovery machine, run
 gpg --decrypt "$ARCHIVE" | tar -tzf -
 ```
 
+## Access alerts (root, auditd)
+
+`access.py` reads the kernel audit log. It stays silent until a session from another computer, under any
+account including root, **reaches** a protected folder: opens a file in it, runs a command in it, names it in a
+command, or makes the red warning fire. Then it sends one alert (account, address, sign-in time and the ten
+commands just before), then that session's commands about once a minute, then "Signed out.". Passwords written
+inside a command (`-p…`, `--password=…`, `user:pass@`, `TOKEN=…`, Telegram tokens) are masked first.
+Sessions that never touch the folder send nothing, and trusted computers send nothing at all: a listed address
+**and**, when you list keys, the SSH key it signed in with. A password sign-in from a trusted address is reported.
+
+Install as root (Debian / Ubuntu shown):
+
+```bash
+apt install auditd
+install -d -m 755 /usr/local/lib/shellsentry && install -m 644 access.py watch.py /usr/local/lib/shellsentry/
+install -d -m 700 /etc/shellsentry && install -m 600 access.conf.example /etc/shellsentry/access.conf
+nano /etc/shellsentry/access.conf          # folders, your address and key, Telegram / e-mail
+python3 /usr/local/lib/shellsentry/access.py --rules > /etc/audit/rules.d/50-shellsentry.rules
+augenrules --load
+python3 /usr/local/lib/shellsentry/access.py --test-send
+install -m 644 shellsentry-access.service /etc/systemd/system/
+systemctl daemon-reload && systemctl enable --now shellsentry-access
+```
+
+`--dry-run` prints the messages instead of sending them, `--parse FILE` shows what a saved audit log would
+have sent, and `--include-trusted` treats your own computer like any other, for testing.
+
+The rules record every command typed in a login session, on the server's own disk, in `/var/log/audit`.
+Tell the people who use the server. Command lines can hold secrets that the masking does not recognise, so
+keep the audit log and the alert destinations private. The configuration file holds your bot token and mail
+password: the program refuses to start unless it belongs to root with mode 600.
+
 ## Limitations
 
-This is a warning and change detector. It cannot identify who read a file,
-detect plain copies, block administrators or terminate other sessions. It
-does not record commands or collect device identifiers. The prompt hook
-cannot stop file access before the next prompt, noninteractive commands,
-SFTP, or access from shells that have not loaded it.
-An administrator can modify or disable a local monitor.
+This is a warning and change detector. The prompt hook cannot stop file access before the next prompt,
+noninteractive commands, SFTP, or access from shells that have not loaded it, and its block only applies to
+shells that load it. The access alerts report, they do not stop anything; a command launched by a program
+rather than typed is left out, and a session can stay quiet by not touching the folder. Root can modify or
+disable every part of it, the audit rules included, so an alert that stops arriving is a reason to look.
 
 ## Tests
 
-Run `python3 -m unittest -v` from the repository. Notification tests use mocks.
+Run `python3 -m unittest -v` from the repository. Notification tests use mocks; the access tests use a made-up
+audit log. `tools/make_logo.py` redraws `logo.png` from `ghost.txt` (needs Pillow and Noto Sans CJK).

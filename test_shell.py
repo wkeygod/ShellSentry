@@ -8,35 +8,38 @@ import unittest
 
 
 class ShellExit(unittest.TestCase):
-    def run_shell(self, enabled='1', ssh=True, match=True, target='alias'):
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            (root / 'private/sub').mkdir(parents=True)
-            (root / 'private-other').mkdir()
+    def run_shell(self, enabled='1', ssh=True, match=True, target='alias', extra=None, temp=None):
+        if temp is None:
+            with tempfile.TemporaryDirectory() as temp:
+                return self.run_shell(enabled, ssh, match, target, extra, temp)
+        root = Path(temp)
+        (root / 'private/sub').mkdir(parents=True, exist_ok=True)
+        (root / 'private-other').mkdir(exist_ok=True)
+        if not (root / 'alias').is_symlink():
             (root / 'alias').symlink_to(root / 'private/sub')
-            master, slave = pty.openpty()
-            try:
-                env = dict(PATH='/usr/bin:/bin', HOME=temp, PS1='test> ',
-                           FOLDER_NOTICE_DIR=str(root / 'private'),
-                           FOLDER_NOTICE_EXIT_SSH=enabled,
-                           HOOK=str(Path('notice.bash').resolve()))
-                if ssh:
-                    env.update(SSH_CONNECTION='192.0.2.1 1234 192.0.2.2 22',
-                               SSH_TTY=os.ttyname(slave) if match else '/dev/null')
-                with subprocess.Popen(['bash','--norc','--noprofile','-i'], stdin=slave,
-                                      cwd=temp, env=env, stdout=subprocess.PIPE,
-                                      stderr=subprocess.PIPE) as child:
-                    os.write(master, f'source "$HOOK"\ncd {target}\necho survived\nexit 0\n'.encode())
-                    try:
-                        out, err = child.communicate(timeout=5)
-                    except subprocess.TimeoutExpired:
-                        child.kill()
-                        child.wait()
-                        raise
-                    return child.returncode, out, err
-            finally:
-                os.close(master)
-                os.close(slave)
+        master, slave = pty.openpty()
+        try:
+            env = dict(PATH='/usr/bin:/bin', HOME=temp, PS1='test> ',
+                       FOLDER_NOTICE_DIR=str(root / 'private'),
+                       FOLDER_NOTICE_EXIT_SSH=enabled, FOLDER_NOTICE_LOG='0',
+                       HOOK=str(Path('notice.bash').resolve()), **(extra or {}))
+            if ssh:
+                env.setdefault('SSH_CONNECTION', '192.0.2.1 1234 192.0.2.2 22')
+                env['SSH_TTY'] = os.ttyname(slave) if match else '/dev/null'
+            with subprocess.Popen(['bash','--norc','--noprofile','-i'], stdin=slave,
+                                  cwd=temp, env=env, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE) as child:
+                os.write(master, f'source "$HOOK"\ncd {target}\necho survived\nexit 0\n'.encode())
+                try:
+                    out, err = child.communicate(timeout=5)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait()
+                    raise
+                return child.returncode, out, err
+        finally:
+            os.close(master)
+            os.close(slave)
 
     def test_exit(self):
         for path in ('private', 'private/sub', 'alias'):
@@ -55,3 +58,38 @@ class ShellExit(unittest.TestCase):
                 self.assertEqual(status, 0, err)
                 self.assertIn(b'survived', out)
                 self.assertNotIn(b'closing this SSH shell', err)
+
+    def test_block(self):
+        with tempfile.TemporaryDirectory() as temp:
+            block = dict(FOLDER_NOTICE_BLOCK_MINUTES='30')
+            self.assertEqual(self.run_shell(extra=block, temp=temp)[0], 77)
+            # The next shell from that address is closed before it can do anything.
+            status, out, err = self.run_shell(target='private-other', extra=block, temp=temp)
+            self.assertEqual(status, 77, err)
+            self.assertNotIn(b'survived', out)
+            self.assertIn(b'blocked for 30 more minute', err)
+            # Another address is not blocked.
+            other = dict(block, SSH_CONNECTION='192.0.2.9 1234 192.0.2.2 22')
+            self.assertEqual(self.run_shell(target='private-other', extra=other, temp=temp)[0], 0)
+            # Without the option nothing is blocked.
+            self.assertEqual(self.run_shell(target='private-other', temp=temp)[0], 0)
+
+    def test_trusted_address(self):
+        trust = dict(FOLDER_NOTICE_TRUST='192.0.2.5 192.0.2.1', FOLDER_NOTICE_BLOCK_MINUTES='30')
+        status, out, err = self.run_shell(extra=trust)
+        self.assertEqual(status, 0, err)
+        self.assertIn(b'survived', out)
+        self.assertIn(b'[PRIVATE DIRECTORY]', err)
+
+
+class Ghost(unittest.TestCase):
+    def test_ghost_on_wide_terminal(self):
+        with tempfile.TemporaryDirectory() as temp:
+            (Path(temp) / 'private').mkdir()
+            for columns, shown in (('80', True), ('40', False)):
+                env = dict(PATH='/usr/bin:/bin', HOME=temp, COLUMNS=columns, FOLDER_NOTICE_DIR='private',
+                           FOLDER_NOTICE_LOG='0', HOOK=str(Path('notice.bash').resolve()))
+                result = subprocess.run(['bash', '--norc', '--noprofile', '-i'], input='source "$HOOK"\ncd private\n',
+                                        cwd=temp, env=env, capture_output=True, text=True)
+                self.assertEqual('呪呪呪呪呪' in result.stderr, shown, result.stderr)
+                self.assertIn('見ているぞ', result.stderr)

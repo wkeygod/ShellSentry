@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import smtplib
 import stat
 import subprocess
 import sys
@@ -62,7 +63,7 @@ def backup(root, state, recipient):
         out.rename(state / f'snapshot-{now}.gpg')
 
 
-def notify(message):
+def notify(message, subject='ShellSentry'):
     email = os.getenv('NOTICE_EMAIL')
     token = os.getenv('NOTICE_BOT_TOKEN')
     chat = os.getenv('NOTICE_CHAT_ID')
@@ -70,17 +71,18 @@ def notify(message):
     if email:
         mail = EmailMessage()
         mail['To'] = email
-        mail['Subject'] = 'ShellSentry'
+        mail['Subject'] = subject
         mail.set_content(message)
         try:
-            subprocess.run(['/usr/sbin/sendmail', '-i', '-t'], input=mail.as_bytes(), check=True, timeout=30)
-        except (OSError, subprocess.SubprocessError):
+            send_mail(mail)
+        except (OSError, smtplib.SMTPException, subprocess.SubprocessError, ValueError):
             failures.append('email')
     if token or chat:
         try:
             if not chat or not re.fullmatch(r'[0-9]+:[A-Za-z0-9_-]+', token or ''):
                 raise ValueError()
-            data = urllib.parse.urlencode({'chat_id': chat, 'text': message}).encode()
+            text = (subject + '\n' + message)[:4000]
+            data = urllib.parse.urlencode({'chat_id': chat, 'text': text}).encode()
             with urllib.request.urlopen(f'https://api.telegram.org/bot{token}/sendMessage', data, timeout=15) as res:
                 if not json.load(res).get('ok'):
                     raise ValueError()
@@ -88,6 +90,27 @@ def notify(message):
             failures.append('Telegram')
     if failures:
         print('Delivery failed for ' + ', '.join(failures), file=sys.stderr, flush=True)
+    return not failures
+
+
+def send_mail(mail):
+    """Through an SMTP account when NOTICE_SMTP_HOST is set (port 465 SSL, else STARTTLS), else local sendmail."""
+    host = os.getenv('NOTICE_SMTP_HOST')
+    if not host:
+        subprocess.run(['/usr/sbin/sendmail', '-i', '-t'], input=mail.as_bytes(), check=True, timeout=30)
+        return
+    port = int(os.getenv('NOTICE_SMTP_PORT') or 465)
+    user = os.getenv('NOTICE_SMTP_USER', '')
+    mail['From'] = os.getenv('NOTICE_FROM') or user
+    if port == 465:
+        server = smtplib.SMTP_SSL(host, port, timeout=30)
+    else:
+        server = smtplib.SMTP(host, port, timeout=30)
+        server.starttls()
+    with server:
+        if user:
+            server.login(user, os.getenv('NOTICE_SMTP_PASSWORD', ''))
+        server.send_message(mail)
 
 
 def main():

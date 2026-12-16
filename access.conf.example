@@ -1,0 +1,21 @@
+# Copy to /etc/shellsentry/access.conf, owned by root, mode 600 (it holds secrets).
+# Name used in the messages.
+NAME=My project
+# Folders to protect, separated by ":".
+WATCH_DIRS=/srv/my-project:/srv/my-project-backups
+# Words that count when a command names them (default: the folder names).
+WATCH_WORDS=my-project
+# Your own computer: its address, and its SSH key fingerprint (ssh-keygen -lf ~/.ssh/id_ed25519.pub).
+# With keys listed, a sign-in from that address with a password is still reported.
+TRUSTED_ADDRS=192.0.2.10
+TRUSTED_KEYS=SHA256:replace-with-your-key-fingerprint
+# Telegram
+NOTICE_BOT_TOKEN=
+NOTICE_CHAT_ID=
+# E-mail: to this address, through local sendmail, or through an SMTP account when NOTICE_SMTP_HOST is set
+NOTICE_EMAIL=
+NOTICE_SMTP_HOST=
+NOTICE_SMTP_PORT=465
+NOTICE_SMTP_USER=
+NOTICE_SMTP_PASSWORD=
+NOTICE_FROM=

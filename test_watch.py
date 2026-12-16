@@ -72,3 +72,16 @@ exit
         with patch('watch.subprocess.Popen') as proc:
             watch.backup(self.root,self.state,'A'*40)
             proc.assert_not_called()
+
+
+class TestSmtp(unittest.TestCase):
+    def test_smtp_account(self):
+        env = {'NOTICE_EMAIL': 'admin@example.invalid', 'NOTICE_SMTP_HOST': 'smtp.example.invalid',
+               'NOTICE_SMTP_USER': 'sender@example.invalid', 'NOTICE_SMTP_PASSWORD': 'x'}
+        with patch.dict(os.environ, env, clear=True), patch('watch.smtplib.SMTP_SSL') as smtp, \
+                patch('watch.subprocess.run') as sendmail:
+            self.assertTrue(watch.notify('hello', 'Subject'))
+            server = smtp.return_value
+            server.login.assert_called_once_with('sender@example.invalid', 'x')
+            server.send_message.assert_called_once()
+            sendmail.assert_not_called()

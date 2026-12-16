@@ -1,0 +1,12 @@
+[Unit]
+Description=ShellSentry access alerts
+After=auditd.service network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/python3 /usr/local/lib/shellsentry/access.py --config /etc/shellsentry/access.conf
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
