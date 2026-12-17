@@ -31,6 +31,26 @@ _folder_notice_ghost() {
     printf '\n\033[1;31m%s\033[0m\n' "$(<"$_folder_notice_home/ghost.txt")" >&2
 }
 
+# A big white-on-red STOP box, shown once. One terminal bell (FOLDER_NOTICE_BELL=0 silences it);
+# FOLDER_NOTICE_STOP=0 hides the box. It prints a fixed number of lines once, never in a loop.
+_folder_notice_stop() {
+    [[ ${FOLDER_NOTICE_STOP:-1} == 1 ]] || return 0
+    [[ ${FOLDER_NOTICE_BELL:-1} == 1 ]] && printf '\a' >&2
+    printf '\033[1;37;41m' >&2
+    printf '%s\n' \
+        '  ==============================================  ' \
+        '  ||                                          ||  ' \
+        '  ||        S T O P  -  ACCESS DENIED         ||  ' \
+        '  ||                                          ||  ' \
+        '  ||   You have been CAUGHT.                  ||  ' \
+        '  ||   This session is LOGGED and REPORTED.   ||  ' \
+        '  ||   The owner has already been alerted.    ||  ' \
+        '  ||   Disconnect now.                        ||  ' \
+        '  ||                                          ||  ' \
+        '  ==============================================  ' >&2
+    printf '\033[0m\n' >&2
+}
+
 # Who is here: computer name, SSH client, terminal (FOLDER_NOTICE_DETAILS=0 hides it).
 _folder_notice_details() {
     [[ ${FOLDER_NOTICE_DETAILS:-1} == 1 ]] || return 0
@@ -86,6 +106,7 @@ _folder_notice_prompt() {
     here=$(pwd -P) || return 0
     if [[ $here == "$_folder_notice_root" || $here == "$_folder_notice_root/"* ]]; then
         if [[ $_folder_notice_inside == 0 ]]; then
+            _folder_notice_stop
             _folder_notice_ghost
             printf '\n\033[1;31m[PRIVATE DIRECTORY] Authorized access only. 見ているぞ\nLeave this folder if you do not have permission.\033[0m\n' >&2
             _folder_notice_details
@@ -107,6 +128,7 @@ _folder_notice_prompt() {
 # A new shell from a blocked address is closed straight away.
 if [[ ${FOLDER_NOTICE_EXIT_SSH:-0} == 1 ]] && _folder_notice_ssh && ! _folder_notice_trusted; then
     if _folder_notice_left=$(_folder_notice_still_blocked); then
+        _folder_notice_stop
         _folder_notice_ghost
         printf '\n\033[1;31m見ているぞ  ShellSentry: this address is blocked for %s more minute(s).\033[0m\n' "$_folder_notice_left" >&2
         _folder_notice_log
