@@ -236,6 +236,19 @@ shells that load it. The access alerts report, they do not stop anything; a comm
 rather than typed is left out, and a session can stay quiet by not touching the folder. Root can modify or
 disable every part of it, the audit rules included, so an alert that stops arriving is a reason to look.
 
+## Recent improvements (December 2026)
+
+- The first alert now carries the visitor's whole identity in one place: the computer name (including a
+  Windows/NetBIOS name when the computer is on the same local network), the SSH client address and port, the
+  network card (MAC) and its maker, whether a key or a password was used, and the command that reached the
+  folder.
+- A session opened with `sudo -i` or `su -` is now traced back to the real SSH login, instead of being reported
+  as coming from the server itself.
+- `access.py` remembers where each session came from for a few minutes, so a busy server no longer spends a large
+  part of a processor core re-reading every process on every command.
+- The lines quoted from a warning log (`WATCH_FILES` / `TRAP_TAIL_LINES`) are cleaned of colour and animation
+  codes, and the most recent entry is always shown in full, so the alert stays readable.
+
 ## Tests
 
 Run `python3 -m unittest -v` from the repository. Notification tests use mocks; the access tests use a made-up
