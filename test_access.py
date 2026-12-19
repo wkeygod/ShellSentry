@@ -137,7 +137,7 @@ class Extras(unittest.TestCase):
             c.backup.running.join(10)
             report = [m for m in sent if m[0].startswith('Backup')]
             self.assertIn('Backup finished (exit 0)', report[0][0])
-            self.assertIn('dump-done', report[0][1])
+            self.assertIn('exit 0', report[0][1])
             again = self.run_log(log(ses='6', commands=[('ls', DIR)]), c)
             self.assertIn('less than 10 minutes', again[0][1])
 

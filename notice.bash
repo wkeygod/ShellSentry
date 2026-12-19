@@ -42,9 +42,9 @@ _folder_notice_stop() {
         '  ||                                          ||  ' \
         '  ||        S T O P  -  ACCESS DENIED         ||  ' \
         '  ||                                          ||  ' \
-        '  ||   You have been CAUGHT.                  ||  ' \
-        '  ||   This session is LOGGED and REPORTED.   ||  ' \
-        '  ||   The owner has already been alerted.    ||  ' \
+        '  ||   Restricted directory.                  ||  ' \
+        '  ||   Authorized personnel only.             ||  ' \
+        '  ||   Activity may be recorded.              ||  ' \
         '  ||   Disconnect now.                        ||  ' \
         '  ||                                          ||  ' \
         '  ==============================================  ' >&2
@@ -56,7 +56,9 @@ _folder_notice_details() {
     [[ ${FOLDER_NOTICE_DETAILS:-1} == 1 ]] || return 0
     local from=${SSH_CONNECTION%% *} name='' term
     term=$(tty 2>/dev/null) || term='?'
-    if [[ -n $from ]]; then
+    if [[ ${FOLDER_NOTICE_DEMO:-0} == 1 ]]; then
+        printf '\033[1;31m> Simulation | SSH client: 192.0.2.1 | TTY: %s\033[0m\n' "$term" >&2
+    elif [[ -n $from ]]; then
         name=$(timeout 2 getent hosts "$from" 2>/dev/null | awk '{print $2; exit}')
         [[ -n $name ]] || name=$(timeout 2 avahi-resolve -a "$from" 2>/dev/null | awk '{print $2; exit}')
         printf '\033[1;31m> Computer: %s | SSH client: %s | TTY: %s\033[0m\n' "${name:-unknown}" "$SSH_CONNECTION" "$term" >&2

@@ -1,0 +1,2 @@
+# Optional host-wide final rule. Loading this locks rule changes until reboot.
+-e 2

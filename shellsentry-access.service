@@ -4,6 +4,24 @@ After=auditd.service network-online.target
 Wants=network-online.target
 
 [Service]
+UMask=0077
+NoNewPrivileges=true
+RestrictNamespaces=true
+RestrictRealtime=true
+ProtectKernelLogs=true
+ProtectClock=true
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+PrivateDevices=true
+PrivateTmp=true
+StateDirectoryMode=0700
+StateDirectory=shellsentry
+Environment=GNUPGHOME=/var/lib/shellsentry/gnupg
 ExecStart=/usr/bin/python3 /usr/local/lib/shellsentry/access.py --config /etc/shellsentry/access.conf
 Restart=always
 RestartSec=5

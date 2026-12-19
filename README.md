@@ -21,6 +21,15 @@ Run each component independently, on a system you administer.
 | Email and Telegram | Sends change counts without filenames |
 | Encrypted snapshots | Encrypts a folder archive with a GPG public key |
 
+## Preview the warning and SSH shell exit
+
+Run `python3 demo.py` in the checkout. The preview uses a temporary directory
+and a disposable Bash terminal with simulated SSH metadata. Only the child
+shell closes. The preview disables logging, network lookups and blocking.
+Use `--quiet` to suppress the terminal bell or `--warning-only` to keep the
+child alive through the warning. Audible sound depends on terminal settings.
+The ghost appears at widths of 60 columns or more when its file is available.
+
 ## Try it with dummy files
 
 From this repository, using Python 3.11 or later and Bash 5.1 or later, run
@@ -108,21 +117,78 @@ alerts below use. Set `FOLDER_NOTICE_LOG=0` to turn it off.
 
 ## Monitor a real project
 
-Start from files you have independently verified. Use a private state directory
-outside the project, with a different directory for each baseline.
+Use Python 3.11+ on Linux. The source checkout supports `python3 -m shellsentry`.
+Installing the Python package also provides the `shellsentry` command. Keep
+`watch.py` for unsigned demonstrations only. Use a fresh, private state directory
+outside the monitored tree for each release.
 
 ```bash
-python3 watch.py "$HOME/project" --state "$HOME/.local/state/ShellSentry/project" --interval 60
+root=/srv/project
+state=/var/lib/shellsentry-monitor
+keys=/etc/shellsentry/trusted.gpg
+python3 -m shellsentry baseline "$root" --state "$state" --exclude cache
 ```
 
-The first scan saves a baseline. Later scans compare file hashes, owners,
-groups, modes, symlink targets and directory entries. The monitor prints
-changed paths locally. Stop it with Ctrl+C. After reviewing an intentional
-release, start with a new state directory to establish a new baseline.
+The candidate records exact root-relative exclusions, modes, owners, links and
+SHA-256 digests. Exclusions prune subtrees from scans only. Independently
+compare the candidate with a known-good release on an offline signing machine.
+There, sign the reviewed bytes and export only the designated verification key.
 
-Scanning reads every regular file each time. Use a larger interval on large
-trees. Brief changes between scans can be missed. A scan error can stop the
-monitor. Check its output and supervise it if you need continuous operation.
+```bash
+gpg --local-user "$SIGNER" --detach-sign baseline.json
+gpg --export "$SIGNER" > trusted.gpg
+sha256sum baseline.json | cut -d " " -f 1 > baseline.sha256
+```
+
+Return `baseline.json.sig` beside the candidate. Provision the independently
+authenticated public keyring outside writable state and the project, owned by
+root. Put the approved lowercase digest in `baseline.sha256` beside the
+keyring through the same trusted release channel. Existing installations
+must supply this file before upgrading. Replace the digest only when approving
+a release. Even an older valid signature fails if its bytes differ from the pin.
+Anyone able to replace the pin can authorize a rollback. The monitor authenticates
+the baseline at startup and retains it in memory. Restart after a release.
+
+```bash
+python3 -m shellsentry status "$root" --state "$state" --keyring "$keys"
+python3 -m shellsentry start "$root" --state "$state" --keyring "$keys" --dry-run --once
+python3 -m shellsentry start "$root" --state "$state" --keyring "$keys"
+```
+
+Status checks current integrity. Status and one-shot scans exit 0 for clean,
+1 for differences and 2 for configuration or verification errors. Inotify
+coalesces bursts before a full scan. The interval also triggers reconciliation
+(default 60 seconds). Large trees cost more to rehash and transient changes
+can disappear between scans. JSON logs go to stderr and rotating private files.
+
+## Service templates and health checks
+
+Review the units before use. The file service reads a root-owned mode 0600
+`/etc/shellsentry/monitor.conf` based on `monitor.conf.example`. Both services
+use the source layout shown in the access installation section. Give each
+service a different HTTPS heartbeat URL with an independent missed-ping alert.
+Allow for scan duration and jitter beyond NOTICE_HEARTBEAT_SECONDS (10800).
+Pending alerts persist in private SQLite state. Each channel retries until
+acknowledged. A crash between delivery and acknowledgement may repeat an
+alert. At 256 distinct pending messages, duplicates still coalesce and new
+messages are dropped with a local error. Protect the database like the audit
+log. Pending alerts follow the current channel credentials on restart.
+Retain the state directory across restarts and drain the queue before replacing
+release state. Audit recovery requires retained, uncompressed numeric rotations.
+First launch tails new events. Session memory does not survive restarts.
+
+Provision the unprivileged `shellsentry-monitor` user and group with read and
+traverse access to monitored files and ownership of the private monitor state.
+Keep the keyring and digest readable but outside its write permissions.
+Use the supplied verification instance drop-in for that account. The separate
+access service still requires root for audit log and session operations.
+
+The service sandbox limits writes to private temporary storage and the service
+state directory. Use public-only GPG homes there for encryption and provision
+rclone configuration separately. Test custom backup commands under these
+restrictions. PrivateTmp hides host temporary paths. Review the optional
+`audit/99-shellsentry-finalize.rules` separately, after testing all host rules.
+Loading its final rule locks audit configuration until reboot.
 
 ## Optional notifications
 
@@ -150,7 +216,7 @@ fingerprint as the trusted recipient. Keep the secret key on a separate
 recovery machine.
 
 ```bash
-python3 watch.py "$HOME/project" --state "$HOME/.local/state/ShellSentry/project" \
+python3 -m shellsentry start "$root" --state "$state" --keyring "$keys" \
   --recipient "$VERIFIED_FINGERPRINT"
 ```
 
@@ -163,6 +229,29 @@ manage retention separately. To list an archive on the recovery machine, run
 ```bash
 gpg --decrypt "$ARCHIVE" | tar -tzf -
 ```
+
+Set RCLONE_REMOTE to a configured remote destination for encrypted copies.
+Use a remote with independent retention controls. The daily template
+`shellsentry-verify@.timer` takes instance `shellsentry-monitor` or `shellsentry`
+for file or access snapshots respectively. Use it only where snapshots exist.
+`python3 -m shellsentry verify --state "$state"` checks ciphertext sizes
+and SHA-256 sidecars. Check timer failures and regularly test actual decryption
+and restoration on an isolated recovery machine. Local sidecars cannot
+authenticate an archive against a writer who can replace both files.
+
+## Recovery machine only
+
+The optional weekly `shellsentry-recovery.timer` checks a selected remote
+archive on a separate machine. Keep decryption keys off monitored hosts.
+The dedicated `shellsentry-recovery` account uses `/var/lib/shellsentry-recovery`
+as HOME and needs noninteractive GPG decryption and read-only rclone access.
+Provide `REMOTE_ARCHIVE` (a named rclone path ending in .gpg) and
+`EXPECTED_SHA256` (the independently approved ciphertext digest) in root-only
+`/etc/shellsentry/recovery.conf`. Update both to select the next archive.
+Budget temporary space for the ciphertext. The check downloads the archive,
+compares the digest and streams decryption into a tar listing. No archive
+members are extracted. Monitor timer failures independently. This checks the
+selected object only. Application-level restore drills remain necessary.
 
 ## Access alerts (root, auditd)
 
@@ -209,7 +298,9 @@ Install as root (Debian / Ubuntu shown):
 
 ```bash
 apt install auditd
-install -d -m 755 /usr/local/lib/shellsentry && install -m 644 access.py watch.py /usr/local/lib/shellsentry/
+install -d -m 755 /usr/local/lib/shellsentry/shellsentry
+install -m 644 access.py watch.py /usr/local/lib/shellsentry/
+install -m 644 shellsentry/*.py /usr/local/lib/shellsentry/shellsentry/
 install -d -m 700 /etc/shellsentry && install -m 600 access.conf.example /etc/shellsentry/access.conf
 nano /etc/shellsentry/access.conf          # folders, your address and key, Telegram / e-mail
 python3 /usr/local/lib/shellsentry/access.py --rules > /etc/audit/rules.d/50-shellsentry.rules
@@ -220,7 +311,7 @@ systemctl daemon-reload && systemctl enable --now shellsentry-access
 ```
 
 `--dry-run` prints the messages instead of sending them, `--parse FILE` shows what a saved audit log would
-have sent, and `--include-trusted` treats your own computer like any other, for testing.
+have sent. Both suppress disconnections, backup commands, uploads and notifications. The flag `--include-trusted` treats your own computer like any other, for testing.
 
 Ending sessions is strong: list your own computer correctly and keep another way in (the server's screen or a
 console), or you can disconnect yourself. The rules record every command typed in a login session, on the server's own disk, in `/var/log/audit`.

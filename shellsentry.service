@@ -1,0 +1,33 @@
+[Unit]
+Description=ShellSentry signed file integrity monitor
+After=network-online.target
+
+[Service]
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+PrivateDevices=true
+PrivateTmp=true
+StateDirectoryMode=0700
+Type=simple
+User=shellsentry-monitor
+Group=shellsentry-monitor
+CapabilityBoundingSet=
+RestrictNamespaces=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+WorkingDirectory=/usr/local/lib/shellsentry
+EnvironmentFile=/etc/shellsentry/monitor.conf
+ExecStart=/usr/bin/python3 -B -m shellsentry start ${WATCH_ROOT} --state /var/lib/shellsentry-monitor --keyring /etc/shellsentry/trusted.gpg
+StateDirectory=shellsentry-monitor
+Environment=GNUPGHOME=/var/lib/shellsentry-monitor/gnupg
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

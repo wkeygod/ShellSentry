@@ -52,7 +52,7 @@ class ShellExit(unittest.TestCase):
                 self.assertIn(b'SSH client: 192.0.2.1 1234 192.0.2.2 22 | TTY: /dev/pts/', err)
                 self.assertIn(b"Don't turn around.", err)
                 self.assertIn(b'ACCESS DENIED', err)
-                self.assertIn(b'LOGGED and REPORTED', err)
+                self.assertIn(b'Activity may be recorded.', err)
 
     def test_stop_banner_can_be_turned_off(self):
         status, out, err = self.run_shell(extra=dict(FOLDER_NOTICE_STOP='0'))
@@ -103,3 +103,30 @@ class Ghost(unittest.TestCase):
                                         cwd=temp, env=env, capture_output=True, text=True)
                 self.assertEqual('呪呪呪呪呪' in result.stderr, shown, result.stderr)
                 self.assertIn('見ているぞ', result.stderr)
+
+
+class Preview(unittest.TestCase):
+    def test_preview_modes(self):
+        import sys
+        for args, bells, closed in [((), 1, True), (('--quiet', '--warning-only'), 0, False)]:
+            with self.subTest(args=args):
+                result = subprocess.run([sys.executable, 'demo.py', *args],
+                                        env=dict(PATH='/usr/bin:/bin', COLUMNS='80'),
+                                        capture_output=True, check=True, timeout=15)
+                self.assertEqual(result.stdout.count(b'\a'), bells)
+                self.assertIn(b'ACCESS DENIED', result.stdout)
+                self.assertIn('呪呪呪呪呪'.encode(), result.stdout)
+                self.assertEqual(b'exit 77' in result.stdout, closed)
+                self.assertNotIn(b'already been alerted', result.stdout)
+                self.assertNotIn(b'exit 0', result.stdout)
+
+    def test_missing_ghost(self):
+        import shutil
+        import sys
+        with tempfile.TemporaryDirectory() as tmp:
+            for file in ('notice.bash', 'demo.py'):
+                shutil.copy(file, tmp)
+            result = subprocess.run([sys.executable, 'demo.py', '--warning-only'],
+                                    cwd=tmp, capture_output=True, check=True, timeout=15)
+            self.assertIn(b'PRIVATE DIRECTORY', result.stdout)
+            self.assertNotIn('呪呪呪呪呪'.encode(), result.stdout)

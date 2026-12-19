@@ -34,3 +34,8 @@ NOTICE_SMTP_PORT=465
 NOTICE_SMTP_USER=
 NOTICE_SMTP_PASSWORD=
 NOTICE_FROM=
+# Optional external monitor. Configure missed-ping alerts at the endpoint.
+NOTICE_HEARTBEAT_URL=
+NOTICE_HEARTBEAT_SECONDS=10800
+STATE_DIR=/var/lib/shellsentry
+SNAPSHOT_KEEP=10

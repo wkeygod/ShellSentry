@@ -1,0 +1,21 @@
+[Unit]
+Description=Verify ShellSentry ciphertext checksums for %i
+
+[Service]
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+PrivateDevices=true
+PrivateTmp=true
+StateDirectoryMode=0700
+Type=oneshot
+CapabilityBoundingSet=
+PrivateNetwork=true
+WorkingDirectory=/usr/local/lib/shellsentry
+ExecStart=/usr/bin/python3 -B -m shellsentry verify --state /var/lib/%i

@@ -1,0 +1,21 @@
+[Unit]
+Description=Check a selected remote ShellSentry snapshot on a separate recovery host
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=shellsentry-recovery
+WorkingDirectory=/usr/local/lib/shellsentry
+EnvironmentFile=/etc/shellsentry/recovery.conf
+ExecStart=/usr/bin/python3 -B -m shellsentry recover-check --remote ${REMOTE_ARCHIVE} --digest ${EXPECTED_SHA256}
+TimeoutStartSec=7h
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+StateDirectory=shellsentry-recovery
+StateDirectoryMode=0700
+Environment=HOME=/var/lib/shellsentry-recovery
+UMask=0077
+NoNewPrivileges=true
+CapabilityBoundingSet=
+PrivateDevices=true

@@ -20,16 +20,18 @@ import os
 from pathlib import Path
 import pwd
 import re
-import shlex
+import stat
 import signal
 import socket
 import subprocess
 import sys
-import threading
+
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import watch  # noqa: E402  (notify: e-mail and Telegram)
+from shellsentry import audit, notify
+from shellsentry.backup import Backup, split_file
+from shellsentry.logging_setup import configure
 
 CONFIG = '/etc/shellsentry/access.conf'
 AUDIT = '/var/log/audit/audit.log'
@@ -39,8 +41,6 @@ MAX_PER_FLUSH = 80
 UNSET = '4294967295'
 LOOK_AGAIN = 300              # seconds before the origin of a session not watched is looked up again
 KEYS = ('shellsentry_cmd', 'shellsentry_read', 'shellsentry_trap')
-STATE = '/var/lib/shellsentry'
-TELEGRAM_PART = 45 * 1024 * 1024        # a Telegram bot cannot send a file over 50 MB
 OUI_FILES = ('/usr/share/ieee-data/oui.txt', '/usr/share/misc/oui.txt')
 SHELLS = {'bash', 'sh', 'dash', 'zsh', 'fish', 'ksh', 'sudo', 'su', 'sshd', 'sshd-session', 'screen', 'tmux',
           'login', 'script', 'doas', 'runuser'}
@@ -74,11 +74,11 @@ def mask(text):
 
 def read_config(path):
     """KEY=VALUE lines. The file holds secrets: it must belong to root and be readable by root only."""
-    info = os.stat(path)
-    if info.st_mode & 0o077 or (os.geteuid() == 0 and info.st_uid != 0):
-        raise SystemExit(f'{path}: make it owned by root with mode 600')
     cfg = {}
-    with open(path, encoding='utf-8') as fh:
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), encoding='utf-8') as fh:
+        info = os.fstat(fh.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077 or info.st_uid != os.geteuid():
+            raise SystemExit(f'{path}: use a private file owned by the service account (mode 600)')
         for line in fh:
             line = line.strip()
             if line and not line.startswith('#') and '=' in line:
@@ -104,8 +104,8 @@ class Config:
         self.disconnect = cfg.get('DISCONNECT', '0') == '1'
         self.trap_lines = int(cfg.get('TRAP_TAIL_LINES') or 30)
         self.backup = Backup(cfg)
-        for k, v in cfg.items():                       # e-mail / Telegram settings for watch.notify
-            if k.startswith('NOTICE_'):
+        for k, v in cfg.items():                       # e-mail / Telegram settings for notify.notify
+            if k.startswith('NOTICE_') and v and k not in os.environ:
                 os.environ[k] = v
 
     def rules(self):
@@ -261,136 +261,6 @@ def clean(lines):
     return out
 
 
-def split_file(path, size=TELEGRAM_PART):
-    """The file itself when small enough, else parts name.001, name.002... (join: cat name.0* > name)."""
-    if os.path.getsize(path) <= size:
-        return [path]
-    parts = []
-    with open(path, 'rb') as src:
-        while True:
-            chunk = src.read(size)
-            if not chunk:
-                break
-            part = f'{path}.{len(parts) + 1:03d}'
-            with open(part, 'wb') as out:
-                out.write(chunk)
-            parts.append(part)
-    return parts
-
-
-def telegram_file(path, caption):
-    token, chat = os.getenv('NOTICE_BOT_TOKEN', ''), os.getenv('NOTICE_CHAT_ID', '')
-    if not re.fullmatch(r'[0-9]+:[A-Za-z0-9_-]+', token) or not chat:
-        return False
-    try:                       # curl reads the address with the token from stdin: it never shows in the process list
-        out = subprocess.run(['curl', '-sS', '-m', '1200', '-K', '-', '--form-string', f'chat_id={chat}',
-                              '--form-string', f'caption={caption[:1000]}', '-F', f'document=@{path}'],
-                             input=f'url = "https://api.telegram.org/bot{token}/sendDocument"\n',
-                             capture_output=True, text=True, timeout=1300).stdout
-    except (OSError, subprocess.SubprocessError):
-        return False
-    return '"ok":true' in out
-
-
-class Backup:
-    """A backup the moment a session reaches the folder, at most one every BACKUP_GAP_MINUTES (default 10).
-    BACKUP_COMMAND = your own backup command (run as BACKUP_USER when set); otherwise, with SNAPSHOT_RECIPIENT (a GPG
-    key fingerprint), an encrypted copy of WATCH_DIRS and SNAPSHOT_INCLUDE, after BACKUP_PRE_COMMAND (a database dump
-    for example), sent to Telegram (in 45 MB parts) and to RCLONE_REMOTE, the last SNAPSHOT_KEEP kept here."""
-
-    def __init__(self, cfg):
-        self.command = cfg.get('BACKUP_COMMAND', '')
-        self.user = cfg.get('BACKUP_USER', '')
-        self.recipient = cfg.get('SNAPSHOT_RECIPIENT', '')
-        if self.recipient and not re.fullmatch(r'[a-fA-F0-9]{40}|[a-fA-F0-9]{64}', self.recipient):
-            raise SystemExit('SNAPSHOT_RECIPIENT: give the full fingerprint of a GPG public key')
-        self.pre = cfg.get('BACKUP_PRE_COMMAND', '')
-        self.paths = [d for d in cfg.get('WATCH_DIRS', '').split(':') + cfg.get('SNAPSHOT_INCLUDE', '').split(':')
-                      if d.startswith('/')]
-        self.remote = cfg.get('RCLONE_REMOTE', '')
-        self.keep = int(cfg.get('SNAPSHOT_KEEP') or 10)
-        self.gap = float(cfg.get('BACKUP_GAP_MINUTES') or 10) * 60
-        self.state = Path(cfg.get('STATE_DIR') or STATE)
-        self.last, self.running = 0.0, None
-
-    @property
-    def enabled(self):
-        return bool(self.command or self.recipient)
-
-    def start(self, report):
-        """Starts it in the background; returns the sentence for the alert."""
-        if not self.enabled:
-            return ''
-        if self.running and self.running.is_alive():
-            return 'Backup: one is already running.'
-        if time.time() - self.last < self.gap:
-            return f'Backup: the last one started less than {int(self.gap // 60)} minutes ago.'
-        self.last = time.time()
-        self.running = threading.Thread(target=self.run, args=(report,), daemon=True)
-        self.running.start()
-        return 'Backup: started now.'
-
-    def run(self, report):
-        try:
-            self.state.mkdir(mode=0o700, parents=True, exist_ok=True)
-            report(*(self.run_command() if self.command else self.snapshot()))
-        except Exception as e:                          # a backup problem must never stop the watcher
-            report('Backup FAILED', f'{type(e).__name__}: {str(e)[:300]}')
-
-    def run_command(self):
-        argv = shlex.split(self.command)
-        cwd = None
-        if self.user:
-            home = pwd.getpwnam(self.user).pw_dir
-            argv = ['runuser', '-u', self.user, '--', 'env', '-i', f'HOME={home}', f'USER={self.user}',
-                    f'LOGNAME={self.user}', 'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'] + argv
-            cwd = home
-        with open(self.state / 'backup.log', 'a', encoding='utf-8') as log:
-            log.write(f'\n=== {time.strftime("%Y-%m-%d %H:%M:%S")} {self.command}\n')
-            log.flush()
-            code = subprocess.run(argv, stdout=log, stderr=log, stdin=subprocess.DEVNULL, cwd=cwd,
-                                  timeout=3 * 3600).returncode
-            tail = ''
-        try:
-            tail = '\n'.join((self.state / 'backup.log').read_text(errors='replace').splitlines()[-8:])
-        except OSError:
-            pass
-        return (f"Backup {'finished' if code == 0 else 'FAILED'} (exit {code})", mask(tail))
-
-    def snapshot(self):
-        if self.pre:
-            subprocess.run(self.pre, shell=True, check=True, timeout=1800, stdin=subprocess.DEVNULL)
-        name = f'shellsentry-{HOST}-{time.strftime("%Y%m%d-%H%M%S")}.tar.gz.gpg'
-        out = self.state / 'snapshots' / name
-        out.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        rel = [p.lstrip('/') for p in self.paths if os.path.exists(p)]
-        with subprocess.Popen(['tar', '-C', '/', '-czf', '-', '--', *rel], stdout=subprocess.PIPE) as tar:
-            try:
-                subprocess.run(['gpg', '--batch', '--yes', '--trust-model', 'always', '--recipient', self.recipient,
-                                '--output', str(out), '--encrypt'], stdin=tar.stdout, check=True, timeout=3 * 3600)
-            finally:
-                tar.stdout.close()
-            if tar.wait() not in (0, 1):                # 1 = a file changed while it was read
-                raise OSError('tar could not read the folders')
-        size = out.stat().st_size
-        lines = [f'{name} ({size / 1048576:.1f} MB, encrypted for {self.recipient[-16:]})']
-        parts = split_file(str(out))
-        if os.getenv('NOTICE_BOT_TOKEN'):
-            ok = sum(telegram_file(p, f'{name} part {i}/{len(parts)}' if len(parts) > 1 else name)
-                     for i, p in enumerate(parts, 1))
-            lines.append(f'Telegram: {ok} of {len(parts)} file(s) sent' + (' (join: cat name.0* > name)' if len(parts) > 1 else ''))
-        for p in parts:
-            if p != str(out):
-                os.remove(p)
-        if self.remote:
-            r = subprocess.run(['rclone', 'copy', str(out), self.remote], capture_output=True, text=True, timeout=3 * 3600)
-            lines.append(f'{self.remote}: ' + ('copied' if r.returncode == 0 else f'FAILED (exit {r.returncode})'))
-        old = sorted(out.parent.glob('shellsentry-*.gpg'))[:-self.keep]
-        for f in old:
-            f.unlink()
-        return 'Backup made', '\n'.join(lines)
-
-
 def fields(line):
     out = {}
     for k, v in FIELD.findall(line):
@@ -482,9 +352,11 @@ def user_name(uid):
 
 
 class Watcher:
-    def __init__(self, conf, send=None, include_trusted=False, live=True):
+    def __init__(self, conf, send=None, include_trusted=False, live=True, simulate=False):
+        self.simulate = simulate
+        self.dispatcher = None
         self.conf, self.include_trusted, self.live = conf, include_trusted, live
-        self.send = send or (lambda subject, text: watch.notify(text, subject))
+        self.send = send or (lambda subject, text: notify.notify(text, subject))
         self.sessions = {}
         self.origins = {}                    # session -> (address, sshd pid, sign-in time) of every SSH login seen
         self.looked = {}                     # session -> (when, session_origin answer): /proc is not scanned each time
@@ -494,7 +366,7 @@ class Watcher:
         """Trusted = a listed address, AND a listed SSH key when keys are listed (a password sign-in is not)."""
         if self.include_trusted or addr not in self.conf.addrs:
             return False
-        return not self.conf.keys or key_of(pid) in self.conf.keys
+        return not self.conf.keys or (not self.simulate and key_of(pid) in self.conf.keys)
 
     def new(self, addr, acct, start, sshd=None, remote=True, port=None):
         return {'addr': addr, 'acct': acct, 'start': start, 'cmds': [], 'before': [], 'hit': False,
@@ -602,9 +474,14 @@ class Watcher:
         who = details(s) if self.live else [f"Account: {s['acct']}", f"From: {s['addr']}", f"Signed in: {s['start']}"]
         actions = []
         if self.conf.disconnect and s.get('remote') and not hook:
-            n = disconnect(ses) if self.live else 0
-            actions.append(f'Disconnected: {n} process(es) of this session stopped.' if self.live else 'Disconnected.')
-        said = self.conf.backup.start(lambda title, text: self.send(
+            if self.simulate:
+                actions.append('Would disconnect.')
+            elif self.live:
+                n = disconnect(ses)
+                actions.append(f'Disconnected: {n} process(es) of this session stopped.')
+            else:
+                actions.append('Disconnected.')
+        said = '' if self.simulate else self.conf.backup.start(lambda title, text: self.send(
             f"{title}: {self.conf.name}", f"Server: {HOST}\nAfter: {s['acct']} from {s['addr']}\n\n{text}"))
         if said:
             actions.append(said)
@@ -673,6 +550,8 @@ class Watcher:
                   + ('\n\n' + log.rstrip() if log else ''))
 
     def tick(self):
+        if self.dispatcher:
+            self.dispatcher.heartbeat()
         now = time.time()
         for ses in [k for k, (when, _) in self.looked.items() if now - when > LOOK_AGAIN]:
             del self.looked[ses]
@@ -704,48 +583,31 @@ class Watcher:
             self.parts, self.event = [], None
 
     def follow(self, path=AUDIT):
-        fh, ino, from_start = None, None, False
-        while True:
-            try:
-                st = os.stat(path)
-                if fh is None or st.st_ino != ino or st.st_size < fh.tell():
-                    if fh:
-                        fh.close()
-                    fh, ino = open(path, encoding='utf-8', errors='replace'), st.st_ino
-                    if not from_start:
-                        fh.seek(0, os.SEEK_END)
-                    from_start = True        # after a log rotation the new file is read from its start
-                line = fh.readline()
-                if line:
-                    self.feed(line)
-                    continue
-                self.finish()
-            except OSError:
-                fh = None
-            self.tick()
-            time.sleep(1)
+        audit.follow(self, path, None if self.simulate else self.conf.backup.state)
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', default=CONFIG)
-    parser.add_argument('--rules', action='store_true', help='print the auditd rules for the folders')
-    parser.add_argument('--test-send', action='store_true', help='send one test message')
-    parser.add_argument('--parse', metavar='FILE', help='show what a saved audit log would send (sends nothing)')
-    parser.add_argument('--dry-run', action='store_true', help='watch, but print messages instead of sending')
-    parser.add_argument('--include-trusted', action='store_true', help='treat trusted computers like any other')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--rules', action='store_true', help='print audit rules')
+    mode.add_argument('--test-send', action='store_true', help='send a test message')
+    mode.add_argument('--parse', metavar='FILE', help='simulate a saved log')
+    mode.add_argument('--dry-run', action='store_true', help='simulate live events without actions')
+    parser.add_argument('--include-trusted', action='store_true')
     args = parser.parse_args()
     conf = Config(read_config(args.config))
     if args.rules:
         print(conf.rules(), end='')
         return 0
     if args.test_send:
-        ok = watch.notify(f'Server: {HOST}\nYou will be told when someone reaches {conf.name}.',
+        ok = notify.notify(f'Server: {HOST}\nYou will be told when someone reaches {conf.name}.',
                           f'ShellSentry test: {conf.name}')
         return 0 if ok else 1
     show = lambda subject, text: print(f'--- {subject}\n{text}\n', flush=True)  # noqa: E731
     if args.parse:
-        w = Watcher(conf, send=show, include_trusted=args.include_trusted, live=False)
+        w = Watcher(conf, send=show, include_trusted=args.include_trusted, live=False, simulate=True)
         with open(args.parse, encoding='utf-8', errors='replace') as fh:
             for line in fh:
                 w.feed(line)
@@ -754,7 +616,21 @@ def main():
             if not s.get('skip') and s.get('hit'):
                 w.flush(ses, s, closing=True)
         return 0
-    Watcher(conf, send=show if args.dry_run else None, include_trusted=args.include_trusted).follow()
+    if args.dry_run:
+        Watcher(conf, send=show, include_trusted=args.include_trusted, simulate=True, live=False).follow()
+        return 0
+    state = conf.backup.state
+    state.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if state.is_symlink() or state.stat().st_uid != os.geteuid() or state.stat().st_mode & 0o077:
+        parser.error('Use a private service-owned state directory')
+    configure(state / 'access.log')
+    dispatcher = notify.Dispatcher(state=state)
+    watcher = Watcher(conf, send=dispatcher.send, include_trusted=args.include_trusted)
+    watcher.dispatcher = dispatcher
+    try:
+        watcher.follow()
+    finally:
+        dispatcher.close()
 
 
 if __name__ == '__main__':

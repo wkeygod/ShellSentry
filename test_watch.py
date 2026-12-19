@@ -60,16 +60,16 @@ exit
 
     def test_delivery(self):
         env = {'NOTICE_EMAIL':'admin@example.invalid','NOTICE_BOT_TOKEN':'123:example','NOTICE_CHAT_ID':'123'}
-        with patch.dict(os.environ,env,clear=True), patch('watch.subprocess.run') as mail, patch('watch.urllib.request.urlopen') as bot:
+        with patch.dict(os.environ,env,clear=True), patch('shellsentry.notify.subprocess.run') as mail, patch('shellsentry.notify.urllib.request.urlopen') as bot:
             bot.return_value.__enter__.return_value.read.return_value = b'{"ok":true}'
             watch.notify('1 modified')
             mail.assert_called_once()
             bot.assert_called_once()
 
     def test_cooldown(self):
-        self.state.mkdir()
+        self.state.mkdir(mode=0o700)
         (self.state / 'snapshot-1.gpg').touch()
-        with patch('watch.subprocess.Popen') as proc:
+        with patch('shellsentry.backup.subprocess.Popen') as proc:
             watch.backup(self.root,self.state,'A'*40)
             proc.assert_not_called()
 
@@ -78,8 +78,8 @@ class TestSmtp(unittest.TestCase):
     def test_smtp_account(self):
         env = {'NOTICE_EMAIL': 'admin@example.invalid', 'NOTICE_SMTP_HOST': 'smtp.example.invalid',
                'NOTICE_SMTP_USER': 'sender@example.invalid', 'NOTICE_SMTP_PASSWORD': 'x'}
-        with patch.dict(os.environ, env, clear=True), patch('watch.smtplib.SMTP_SSL') as smtp, \
-                patch('watch.subprocess.run') as sendmail:
+        with patch.dict(os.environ, env, clear=True), patch('shellsentry.notify.smtplib.SMTP_SSL') as smtp, \
+                patch('shellsentry.notify.subprocess.run') as sendmail:
             self.assertTrue(watch.notify('hello', 'Subject'))
             server = smtp.return_value
             server.login.assert_called_once_with('sender@example.invalid', 'x')
